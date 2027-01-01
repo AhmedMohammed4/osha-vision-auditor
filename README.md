@@ -1,19 +1,38 @@
 # OSHA Vision Auditor
 
-Worksite video review for construction safety. Upload a clip to flag visible hazards, calculate a risk score, and generate a report with references to OSHA standards.
+I built this app to review worksite videos for construction safety. You upload a clip, I sample frames, a vision model flags visible hazards, and the app returns a risk score plus a report with OSHA references.
+
+Live app: https://osha-vision-auditor.vercel.app
 
 ---
 
 ## Features
 
-- **Video Upload** — Drag-and-drop with size validation
-- **Frame analysis** — Reviews sampled frames for visible worksite hazards
-- **OSHA Rule Engine** — Modular rule system for helmet and vest violations
-- **Risk Scoring** — Weighted 0–100 score based on violation severity
-- **Safety report** — Summarizes findings and suggested corrective actions
-- **Interactive Dashboard** — Video player with clickable violation timestamps
-- **Violations Timeline** — Visual timeline of when violations occurred
-- **Supabase Backend** — PostgreSQL + Storage for all data
+- **Video upload:** Drag-and-drop with size and duration checks. Clips can be up to 100 MB and 2 minutes.
+- **Sign-in:** Upload, processing, cancel, and the saved demo require a signed-in account.
+- **Frame sampling:** I take one frame every 2 seconds from the uploaded clip.
+- **Hazard detection:** A vision model reviews sampled frames and flags PPE and site hazards with OSHA citations. The categories I cover are:
+  - Missing hard hat (`no_hard_hat`)
+  - Missing eye protection (`no_eye_protection`)
+  - Missing safety vest (`no_safety_vest`)
+  - Missing gloves (`no_gloves`)
+  - Improper footwear (`improper_footwear`)
+  - Missing fall harness (`no_fall_harness`)
+  - Fall hazard (`fall_hazard`)
+  - Unsafe ladder (`unsafe_ladder`)
+  - Scaffold violation (`scaffold_violation`)
+  - Electrical hazard (`electrical_hazard`)
+  - Housekeeping hazard (`housekeeping_hazard`)
+  - Tool misuse (`tool_misuse`)
+  - Excavation hazard (`excavation_hazard`)
+  - Fire hazard (`fire_hazard`)
+- **Risk scoring:** Weighted 0 to 100 score based on hazard severity and how often findings appear.
+- **Safety report:** Summarizes the recorded findings and suggested follow-up actions, with OSHA citations.
+- **Interactive dashboard:** Video player with clickable finding timestamps.
+- **Findings timeline:** Visual timeline of when findings were recorded.
+- **Audit jobs:** Processing runs in the background. The frontend polls until the audit completes, fails, or is cancelled.
+- **Repeat uploads:** If I upload the same file again under the current analysis version, the app reuses the existing audit.
+- **Supabase backend:** PostgreSQL and Storage for videos, frames, and findings.
 
 ---
 
@@ -24,7 +43,7 @@ Worksite video review for construction safety. Upload a clip to flag visible haz
 | Python | 3.11+ | [python.org](https://www.python.org/downloads/) |
 | Node.js | 18+ | [nodejs.org](https://nodejs.org/) |
 | FFmpeg | Latest | See below |
-| Supabase account | — | [supabase.com](https://supabase.com) |
+| Supabase account | Required | [supabase.com](https://supabase.com) |
 
 ### FFmpeg Installation
 
@@ -46,24 +65,26 @@ sudo apt install ffmpeg
 
 ---
 
-## Step 1 — Supabase Setup
+## Step 1: Supabase Setup
 
 1. Go to [supabase.com](https://supabase.com) and create a new project.
 
 2. Open the **SQL Editor** and run `supabase/schema.sql`, followed by the SQL files in `supabase/migrations/` in filename order.
 
-3. Go to **Storage** → click **New bucket**:
-   - Name: `videos` → enable **Public bucket** → Save
-   - Name: `frames` → enable **Public bucket** → Save
+3. Go to **Storage**, click **New bucket**:
+   - Name: `videos`, enable **Public bucket**, Save
+   - Name: `frames`, enable **Public bucket**, Save
 
-4. Go to **Settings → API** and copy:
-   - `Project URL` → your `SUPABASE_URL`
-   - `anon public` key → your `SUPABASE_ANON_KEY`
-   - `service_role` key → your `SUPABASE_SERVICE_ROLE_KEY`
+4. Go to **Settings, API** and copy:
+   - `Project URL`: your `SUPABASE_URL`
+   - `anon public` key: your `SUPABASE_ANON_KEY`
+   - `service_role` key: your `SUPABASE_SERVICE_ROLE_KEY`
+
+5. Under **Authentication**, enable email sign-in so the upload page can create a session.
 
 ---
 
-## Step 2 — Backend Setup
+## Step 2: Backend Setup
 
 ```bash
 cd osha-vision-auditor/backend
@@ -88,9 +109,11 @@ Edit `backend/.env`:
 ```env
 SUPABASE_URL=https://your-project-id.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+OPENAI_API_KEY=your-openai-api-key
+OPENAI_MODEL=gpt-5.4-mini
 ```
 
-Set the analysis API credential listed in `backend/.env.example`. The model setting in that file is optional.
+`OPENAI_MODEL` is optional. If I leave it blank, the worker uses `gpt-5.4-mini`.
 
 Start the backend (run from the **project root** `osha-vision-auditor/`):
 ```bash
@@ -102,7 +125,7 @@ Verify at: http://localhost:8000/docs
 
 ---
 
-## Step 3 — Frontend Setup
+## Step 3: Frontend Setup
 
 Open a **new terminal**:
 
@@ -130,39 +153,46 @@ Open: http://localhost:3000
 
 ---
 
-For Render, set the backend variables from `backend/.env.example` in the service’s Environment tab. Use a project key with access to the configured model.
+For Render, set the backend variables from `backend/.env.example` in the service Environment tab. Use a project key with access to the configured model.
 
 ---
 
 ## Demo Instructions
 
-1. Find a construction site video (YouTube, stock footage, or your own):
-   - 5–15 seconds for a live demo
-   - Workers visible with or without helmets/vests
-   - Good for testing: any clip where some workers lack PPE
+1. Open http://localhost:3000 and sign in.
 
-2. Download as MP4 (e.g., using `yt-dlp`)
+2. Find a construction site video (YouTube, stock footage, or your own):
+   - 5 to 15 seconds for a live demo
+   - Workers visible with or without helmets or vests
+   - Useful test clip: any short video where some workers lack PPE or a site hazard is clearly visible
 
-3. Upload via the web interface at http://localhost:3000
+3. Download as MP4 (for example, using `yt-dlp`)
 
-4. Wait for the sampled frames to be analyzed and the report to be generated
+4. Upload via the web interface at http://localhost:3000/upload
 
-5. Explore the dashboard:
-   - Click violation markers on the timeline
-   - Click timestamps in the violations table to seek the video
+5. Wait for the sampled frames to be analyzed and the report to be generated
+
+6. Explore the dashboard:
+   - Click finding markers on the timeline
+   - Click timestamps in the findings table to seek the video
    - Expand the Safety Report section
 
 ---
 
 ## API Reference
 
+Upload, process, cancel, and demo routes require a Bearer token from the signed-in user.
+
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/api/upload-video` | Upload video file (multipart/form-data) |
-| `POST` | `/api/process-video/{id}` | Start synchronous processing |
+| `POST` | `/api/upload-video` | Upload a video file (multipart/form-data), or reuse an identical prior upload |
+| `POST` | `/api/process-video/{id}` | Queue background processing |
+| `POST` | `/api/video/{id}/cancel` | Cancel a processing audit |
+| `GET` | `/api/demo` | Return the saved demo audit id |
+| `GET` | `/api/videos` | List video records |
 | `GET` | `/api/video/{id}` | Get video status and metadata |
-| `GET` | `/api/video/{id}/violations` | Get all violations |
-| `GET` | `/api/video/{id}/report` | Get or generate safety report |
+| `GET` | `/api/video/{id}/violations` | Get recorded findings |
+| `GET` | `/api/video/{id}/report` | Get or generate the safety report |
 | `GET` | `/health` | Health check |
 
 Interactive docs: http://localhost:8000/docs
@@ -176,10 +206,12 @@ osha-vision-auditor/
 ├── backend/                    # FastAPI backend
 │   ├── main.py                # App entry point
 │   ├── routers/
-│   │   ├── video.py           # Upload, process, fetch endpoints
-│   │   └── report.py          # LLM report endpoint
+│   │   ├── video.py           # Upload, process, cancel, fetch endpoints
+│   │   └── report.py          # Safety report endpoint
 │   ├── models/schemas.py      # Pydantic models
 │   ├── services/
+│   │   ├── audit_jobs.py      # Audit run updates and stall timeout
+│   │   ├── auth.py            # Signed-in user checks
 │   │   ├── supabase_client.py # DB client
 │   │   └── storage.py         # Supabase Storage helpers
 │   ├── requirements.txt
@@ -187,14 +219,19 @@ osha-vision-auditor/
 │
 ├── worker/                     # Processing pipeline
 │   ├── pipeline.py            # Orchestrator: process_video()
-│   ├── detector.py            # Sampled frame analysis
-│   ├── rule_engine.py         # OSHA violation rules
+│   ├── detector.py            # Vision review of sampled frames
+│   ├── openai_client.py       # Shared OpenAI client and model setting
+│   ├── osha_citations.py      # OSHA citation lookup for finding types
+│   ├── rule_engine.py         # Unused leftover from the earlier rule pass
 │   ├── risk_scorer.py         # Risk score calculation
 │   └── llm_report.py          # Safety report generation
 │
 ├── frontend/                   # Next.js 14 frontend
 │   ├── app/
-│   │   ├── page.tsx           # Upload page
+│   │   ├── page.tsx           # Landing page
+│   │   ├── auth/              # Sign-in and sign-up
+│   │   ├── upload/            # Upload page
+│   │   ├── history/           # Past audits
 │   │   └── dashboard/[id]/    # Video dashboard
 │   ├── components/
 │   │   ├── VideoUploader.tsx  # Drag-and-drop uploader
@@ -209,8 +246,11 @@ osha-vision-auditor/
 │   ├── types/index.ts
 │   └── .env.example
 │
-├── supabase/schema.sql         # Database schema
-├── docs/architecture.md        # Architecture diagrams
+├── supabase/
+│   ├── schema.sql             # Database schema
+│   └── migrations/            # Follow-up schema changes
+├── docs/architecture.md        # Architecture notes
+├── LICENSE
 └── README.md
 ```
 
@@ -218,15 +258,35 @@ osha-vision-auditor/
 
 ## Risk Score Explanation
 
+The score is a 0 to 100 review priority. I take the higher of two values: a frequency score from the weighted findings, and a severity floor from the most serious finding (`highest weight * 10`). Extra uneventful frames cannot pull a serious finding down.
+
 | Score | Level | Meaning |
 |-------|-------|---------|
-| 0–33 | 🟢 Low | Minor PPE gaps |
-| 34–66 | 🟡 Moderate | Significant non-compliance |
-| 67–100 | 🔴 High | Severe, immediate action required |
+| 0 to 33 | Low | Lower review priority |
+| 34 to 66 | Moderate | Needs follow-up |
+| 67 to 100 | High | Serious finding, review first |
 
-**Weights used:**
-- Hard hat violation: **5 points**
-- Safety vest violation: **3 points**
+**Weights used** (from `worker/risk_scorer.py`):
+
+| Finding type | Weight |
+|--------------|--------|
+| `fall_hazard` | 9.0 |
+| `electrical_hazard` | 9.0 |
+| `excavation_hazard` | 8.0 |
+| `fire_hazard` | 7.5 |
+| `no_fall_harness` | 7.0 |
+| `no_hard_hat` | 6.0 |
+| `unsafe_ladder` | 6.0 |
+| `scaffold_violation` | 5.0 |
+| `no_eye_protection` | 4.0 |
+| `no_safety_vest` | 3.0 |
+| `no_gloves` | 3.0 |
+| `improper_footwear` | 3.0 |
+| `housekeeping_hazard` | 2.0 |
+| `tool_misuse` | 2.0 |
+| unknown type | 3.0 |
+
+The frequency baseline uses a max weight of 9.0 and up to 4 findings per sampled frame.
 
 ---
 
@@ -241,8 +301,11 @@ osha-vision-auditor/
 - Try converting your video: `ffmpeg -i input.mov output.mp4`
 
 **Video analysis fails:**
-- Check that the backend analysis credential is set and its project can access the selected model.
-- Check the backend logs for provider errors.
+- Check that `OPENAI_API_KEY` is set and the project can access the selected model
+- Check the backend logs for provider errors
+
+**Upload asks me to sign in:**
+- Create an account on `/auth`, then return to `/upload`
 
 **Supabase upload fails:**
 - Verify the `videos` and `frames` buckets exist and are set to **Public**
@@ -252,4 +315,4 @@ osha-vision-auditor/
 
 ## License
 
-MIT — built for hackathon demonstration purposes.
+MIT. See [LICENSE](LICENSE). I built this for a hackathon demonstration.
