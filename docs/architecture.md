@@ -1,40 +1,46 @@
-# OSHA Vision Auditor — Architecture
+# OSHA Vision Auditor: Architecture
+
+I run a Next.js frontend, a FastAPI backend, a background audit worker, and Supabase for auth, Postgres, and file storage. Sampled frames go to an OpenAI vision model. Findings get OSHA citations, a risk score, and a written report.
 
 ## System Overview
 
 ```
-                    ┌──────────────────────────────┐
-                    │   Browser (localhost:3000)    │
-                    │   Next.js 14 + React Query   │
-                    └──────────┬───────────────────┘
-                               │ HTTP
-                    ┌──────────▼───────────────────┐
-                    │   FastAPI (localhost:8000)    │
-                    │   Python 3.11 + Uvicorn      │
-                    └──────────┬───────────────────┘
-                               │
-              ┌────────────────┴─────────────────┐
-              │                                  │
-   ┌──────────▼──────────┐          ┌────────────▼──────────┐
-   │  Supabase Postgres  │          │  Supabase Storage     │
-   │  - videos           │          │  - videos/bucket      │
-   │  - violations       │          │  - frames/bucket      │
-   │  - frames           │          └───────────────────────┘
-   └─────────────────────┘
-              │
-   ┌──────────▼──────────────────────────────────┐
-   │   Worker Pipeline (in-process)              │
-   │                                              │
-   │  1. Download video → tempfile               │
-   │  2. OpenCV frame extraction (1 FPS)         │
-   │  3. YOLOv8n person detection                │
-   │  4. PPE detection (model or heuristic)      │
-   │  5. OSHA rule engine → violations           │
-   │  6. Upload violation frames                 │
-   │  7. Compute risk score                      │
-   │  8. Generate safety report                │
-   │  9. Update DB: status=completed             │
-   └─────────────────────────────────────────────┘
+                    +------------------------------+
+                    |   Browser                    |
+                    |   Next.js 14 + React Query   |
+                    |   Supabase Auth session      |
+                    +--------------+---------------+
+                                   | HTTP + Bearer token
+                    +--------------v---------------+
+                    |   FastAPI                    |
+                    |   Python 3.11 + Uvicorn      |
+                    +------+---------------+-------+
+                           |               |
+              +------------v--+     +------v---------------+
+              | Supabase      |     | Supabase Storage     |
+              | Postgres      |     | - videos bucket      |
+              | - videos      |     | - frames bucket      |
+              | - violations  |     +----------------------+
+              | - frames      |
+              | Auth users    |
+              +-------+-------+
+                      |
+           +----------v----------------------------------+
+           | Worker pipeline (background task)           |
+           |                                             |
+           | 1. Download video to a temp file            |
+           | 2. OpenCV samples one frame every 2 seconds |
+           | 3. detector.py sends each frame to OpenAI   |
+           |    vision through openai_client.py          |
+           | 4. osha_citations.py fills missing OSHA     |
+           |    citation fields                          |
+           | 5. Upload evidence frames for findings      |
+           | 6. risk_scorer.py computes the 0 to 100     |
+           |    review priority                          |
+           | 7. llm_report.py writes the safety report   |
+           | 8. finish_audit saves findings and marks    |
+           |    the video completed                      |
+           +---------------------------------------------+
 ```
 
 ## Request Flow
@@ -42,74 +48,92 @@
 ### Video Upload
 ```
 POST /api/upload-video
-  → validate (size, extension)
-  → upload bytes to Supabase Storage bucket: videos
-  → INSERT into videos table (status: uploaded)
-  → return { video_id }
+  -> require a signed-in user
+  -> validate size, extension, and empty files
+  -> hash the file bytes
+  -> if this owner already uploaded the same bytes for the current
+     analysis version and model, return the existing video_id
+  -> otherwise upload bytes to Supabase Storage bucket: videos
+  -> INSERT into videos table (status: uploaded, owner_id)
+  -> return { video_id, status }
 ```
 
 ### Video Processing
 ```
 POST /api/process-video/{id}
-  → verify video exists, status=uploaded
-  → call worker.pipeline.process_video(id)  [synchronous]
-    → UPDATE status=processing
-    → download video bytes → temp file
-    → cv2.VideoCapture → extract 1 FPS
-    → for each frame:
-        → PPEDetector.detect() → persons[]
-        → rule_engine.evaluate_frame() → violations[]
-        → upload frame → frame_url
-    → INSERT violations[]
-    → compute_risk_score()
-    → generate_report()
-    → UPDATE status=completed, risk_score, report
-  → return { message: "completed" }
+  -> require a signed-in user
+  -> require OPENAI_API_KEY
+  -> expire a stalled processing run if the worker stopped updating
+  -> if the audit is already processing or completed, return that state
+  -> set status=processing, assign run_id, queue process_video()
+  -> return immediately
+
+Background worker:
+  -> download video bytes to a temp file
+  -> reject clips longer than 2 minutes
+  -> sample frames every 2 seconds
+  -> for each sampled frame:
+        -> detector.detect_violations() via OpenAI vision
+        -> keep findings with visible evidence and confidence >= 0.90
+        -> hydrate OSHA citations
+        -> if the frame has findings, upload the JPEG to frames/
+  -> compute_risk_score()
+  -> generate_report()
+  -> finish_audit RPC writes findings and status=completed
 ```
+
+The frontend polls `GET /api/video/{id}` every 2 seconds while status is `processing`. A processing run can also be cancelled with `POST /api/video/{id}/cancel`.
 
 ### Dashboard Polling
 ```
 Frontend:
-  useQuery([video, id], refetchInterval=2000)
-  → GET /api/video/{id}
-  → when status=completed: navigate + fetch violations
+  useQuery([video, id], refetchInterval=2000 while processing)
+  -> GET /api/video/{id}
+  -> when status=completed: fetch violations and the report
 ```
 
 ## Key Design Decisions
 
-### Synchronous Processing
-Processing is synchronous (blocking) for hackathon simplicity. For production,
-this should be replaced with a job queue (Celery + Redis or Supabase Edge Functions).
+### Background audit jobs
+Processing used to block the request. The API now queues `process_video()` as a FastAPI background task and tracks the run in `backend/services/audit_jobs.py`. Each write is tied to `run_id`, so a cancelled or replaced run cannot overwrite a later one. If `processing_updated_at` goes quiet for 3 minutes, the next status read marks the audit failed so the user can retry.
 
-### PPE Detection Fallback Strategy
-1. **Real PPE model** (if `PPE_MODEL_PATH` is set): Load custom YOLOv8 weights
-2. **Color heuristic** (default): Analyze HSV color regions of person bounding boxes
-   - Head region (top 20%): detect helmet colors
-   - Torso region (25-65%): detect hi-viz vest colors
+### Vision review
+`worker/detector.py` resizes each sampled frame, sends it through `worker/openai_client.py`, and keeps only findings with direct visual evidence. `worker/osha_citations.py` fills `osha_citation` and `osha_reference_text` when the model omits them. `worker/rule_engine.py` is still in the tree, but the pipeline no longer calls it.
+
+### Repeat uploads
+The video id is derived from the analysis version, model name, owner id, and file hash. Uploading the same clip again returns the existing audit instead of starting a second run.
 
 ### Risk Score Formula
 ```
-max_possible = total_seconds × 8 (max weight) × 5 (max persons)
-actual = Σ weight(violation_type)   where helmet=5, vest=3
-score = min(100, (actual / max_possible) × 100)
+max_possible = sampled_frames * 9.0 * 4
+actual       = sum of weights for each recorded finding
+frequency    = (actual / max_possible) * 100
+severity     = highest observed finding weight * 10
+score        = min(100, max(frequency, severity))
 ```
 
+Weights live in `worker/risk_scorer.py`. Fall and electrical hazards are 9.0. A missing hard hat is 6.0. A missing safety vest is 3.0. Unknown types use 3.0.
+
 ### Frame Sampling
-1 frame per second (1 FPS) provides adequate coverage for a 2-minute video
-(120 frames total) while keeping processing time manageable on local hardware.
+I sample one frame every 2 seconds. For a 2-minute clip that is about 60 frames. The worker analyzes frames in batches of 8.
 
 ## Module Responsibilities
 
 | Module | Responsibility |
-|--------|---------------|
+|--------|----------------|
 | `backend/main.py` | App setup, CORS, router mounting |
-| `backend/routers/video.py` | Upload, process, and fetch endpoints |
-| `backend/routers/report.py` | LLM report endpoint |
+| `backend/routers/video.py` | Upload, process, cancel, demo, and fetch endpoints |
+| `backend/routers/report.py` | Safety report endpoint |
 | `backend/models/schemas.py` | Pydantic type validation |
+| `backend/services/auth.py` | Require a signed-in user for upload and processing |
+| `backend/services/audit_jobs.py` | Conditional run updates and stalled-run timeout |
 | `backend/services/supabase_client.py` | DB client singleton |
 | `backend/services/storage.py` | Supabase Storage operations |
-| `worker/pipeline.py` | Orchestrates full processing flow |
-| `worker/detector.py` | YOLOv8 person + PPE detection |
-| `worker/rule_engine.py` | OSHA violation rules |
+| `worker/pipeline.py` | Orchestrates sampling, analysis, scoring, and report save |
+| `worker/detector.py` | Sends sampled frames to the vision model and filters findings |
+| `worker/openai_client.py` | Shared OpenAI client, model name, and failure messages |
+| `worker/osha_citations.py` | OSHA 29 CFR citation text for each finding type |
 | `worker/risk_scorer.py` | Weighted risk calculation |
-| `worker/llm_report.py` | Safety report generation |
+| `worker/llm_report.py` | Safety report generation from recorded findings |
+| `supabase/schema.sql` | Base tables |
+| `supabase/migrations/` | Later columns, RLS lockdown, and `finish_audit` |
